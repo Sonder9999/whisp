@@ -227,4 +227,222 @@ class AsmrOneClientTest {
             assertTrue(job.isCancelled)
         }
     }
+
+    @Test
+    fun loginVerifySessionAnd401AuthMappingBehaveCorrectly() = runBlocking {
+        withMockServer { server ->
+            server.enqueue(
+                response(
+                    """{"token":"jwt-demo-token","user":{"loggedIn":true,"name":"listener@example.com","group":"user"}}""",
+                ),
+            )
+            server.enqueue(
+                response(
+                    """{"auth":true,"user":{"loggedIn":true,"name":"listener@example.com","group":"user"}}""",
+                ),
+            )
+            server.enqueue(
+                MockResponse.Builder().code(401).body("""{"error":"账号或密码错误"}""").build(),
+            )
+            server.enqueue(MockResponse.Builder().code(401).body("Unauthorized").build())
+
+            val anonymousClient = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"))
+            val session = anonymousClient.login("listener@example.com", "demo-pass")
+            assertEquals("jwt-demo-token", session.token)
+            assertEquals("listener@example.com", session.username)
+            assertEquals("user", session.group)
+
+            val loginReq = server.takeRequest()
+            assertEquals("POST", loginReq.method)
+            assertEquals("/api/auth/me", loginReq.url.encodedPath)
+            // Custom non-official host omits Origin: https://asmr.one on /api/auth/*
+            assertNull(loginReq.headers["Origin"])
+
+            val authedClient = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), session.token)
+            val verified = authedClient.verifySession()
+            assertEquals("jwt-demo-token", verified.token)
+            assertEquals("listener@example.com", verified.username)
+            val verifyReq = server.takeRequest()
+            assertEquals("GET", verifyReq.method)
+            assertEquals("Bearer jwt-demo-token", verifyReq.headers["Authorization"])
+
+            try {
+                anonymousClient.login("listener@example.com", "wrong-pass")
+                fail("Expected 401 login failure")
+            } catch (e: IOException) {
+                assertEquals("账号或密码错误", e.message)
+            }
+            server.takeRequest()
+
+            try {
+                authedClient.reviews(1)
+                fail("Expected AsmrAuthRequiredException")
+            } catch (_: AsmrAuthRequiredException) {}
+        }
+    }
+
+    @Test
+    fun probeMirrorsSortsReachableFastestFirstAndFallsBackWhenHealth404() = runBlocking {
+        withMockServer { slowServer ->
+            withMockServer { fallbackServer ->
+                slowServer.enqueue(
+                    MockResponse.Builder()
+                        .code(200)
+                        .body("OK")
+                        .bodyDelay(250, TimeUnit.MILLISECONDS)
+                        .build(),
+                )
+                fallbackServer.enqueue(MockResponse.Builder().code(404).body("Not Found").build())
+                fallbackServer.enqueue(response("""{"works":[$work]}"""))
+
+                val deadUrl = "http://127.0.0.1:1/"
+                val results =
+                    AsmrOneClient.probeMirrors(
+                        baseHttp = okhttp3.OkHttpClient(),
+                        roots =
+                            listOf(
+                                deadUrl,
+                                slowServer.url("/").toString(),
+                                fallbackServer.url("/").toString(),
+                            ),
+                        timeoutMs = 1_500L,
+                    )
+                assertEquals(3, results.size)
+                assertTrue(results[0].reachable)
+                assertTrue(results[1].reachable)
+                assertFalse(results[2].reachable)
+                assertEquals(fallbackServer.url("/").toString(), results[0].root)
+                assertEquals("/api/health", fallbackServer.takeRequest().url.encodedPath)
+                assertEquals("/api/works", fallbackServer.takeRequest().url.encodedPath)
+            }
+        }
+    }
+
+    @Test
+    fun reviewsWorkStateMutationsPlaylistsAndCatalogInPlaceUpdateWork() = runBlocking {
+        withMockServer { server ->
+            server.enqueue(
+                response(
+                    """{"works":[{
+                        "id":1,
+                        "source_id":"RJ00000001",
+                        "title":"示例作品",
+                        "vas":[{"name":"示例声优"}],
+                        "progress":"marked",
+                        "userRating":5,
+                        "review_text":"睡前常听",
+                        "updated_at":"2026-12-02"
+                    }],"pagination":{"totalCount":1}}""",
+                ),
+            )
+            server.enqueue(
+                response(
+                    """{"id":1,"title":"示例作品","progress":"listening","userRating":4,"review_text":"已更新"}""",
+                ),
+            )
+            server.enqueue(response("""{"message":"更新成功"}"""))
+            server.enqueue(response("""{"message":"删除成功"}"""))
+            server.enqueue(
+                response(
+                    """{"playlists":[{"id":"pl-1","name":"__SYS_PLAYLIST_MARKED","works_count":3}]}""",
+                ),
+            )
+            server.enqueue(response("""{"works":[$work],"pagination":{"totalCount":1}}"""))
+
+            val client = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), "jwt-demo")
+            val reviewPage = client.reviews(page = 1, filter = AsmrReviewProgress.MARKED)
+            val reviewReq = server.takeRequest()
+            assertEquals("/api/review", reviewReq.url.encodedPath)
+            assertEquals("marked", reviewReq.url.queryParameter("filter"))
+            val item = reviewPage.works.single()
+            assertEquals("想听", item.review?.progressLabel)
+            assertEquals(5, item.review?.rating)
+
+            val workState = client.workReviewState(1L)
+            val workStateReq = server.takeRequest()
+            assertEquals("/api/work/1", workStateReq.url.encodedPath)
+            assertEquals("2", workStateReq.url.queryParameter("v"))
+            assertEquals("listening", workState.progress)
+            assertEquals(4, workState.rating)
+
+            client.submitReview(
+                workId = 1L,
+                progress = AsmrReviewProgress.LISTENED,
+                rating = null,
+                reviewText = "",
+                previousRating = null,
+                userName = "listener@example.com",
+            )
+            val putReq = server.takeRequest()
+            assertEquals("PUT", putReq.method)
+            assertEquals("true", putReq.url.queryParameter("progressOnly"))
+            assertTrue(putReq.body?.utf8().orEmpty().contains("\"progress\":\"listened\""))
+
+            client.deleteReview(1L)
+            val delReq = server.takeRequest()
+            assertEquals("DELETE", delReq.method)
+            assertEquals("1", delReq.url.queryParameter("work_id"))
+
+            val playlists = client.playlists()
+            assertEquals("我的标记歌单", playlists.single().displayName)
+            server.takeRequest()
+
+            val plWorks = client.playlistWorks("pl-1", page = 1)
+            assertEquals(1, plWorks.works.size)
+            server.takeRequest()
+
+            // Verify AsmrCatalogController in-place update & filtered eviction
+            val controller =
+                AsmrCatalogController(
+                    scope = this,
+                    fetchPage = { _, _ -> reviewPage },
+                )
+            controller.submit(
+                AsmrQuery(
+                    sourceId = "s1",
+                    mode = AsmrQueryMode.REVIEWS,
+                    reviewFilter = AsmrReviewProgress.MARKED,
+                ),
+            )
+            val loaded = controller.state.first { !it.refreshing && it.items.size == 1 }
+            assertEquals(1, loaded.items.size)
+            // Updating rating while keeping "marked" keeps item in place
+            controller.updateWorkReview(
+                1L,
+                AsmrReviewState(progress = AsmrReviewProgress.MARKED, rating = 4),
+            )
+            assertEquals(4, controller.state.value.items.single().review?.rating)
+            // Changing progress to "listened" removes it from the "marked"-filtered view
+            controller.updateWorkReview(
+                1L,
+                AsmrReviewState(progress = AsmrReviewProgress.LISTENED, rating = 4),
+            )
+            assertTrue(controller.state.value.items.isEmpty())
+        }
+    }
+
+    @Test
+    fun trustClusterAndOfficialMirrorUrlRewriteProtectCredentials() {
+        assertTrue(AsmrOneClient.sameTrustCluster("api.asmr.one", "api.asmr-200.com"))
+        assertTrue(AsmrOneClient.sameTrustCluster("api.asmr-100.com", "api.asmr-300.com"))
+        assertFalse(AsmrOneClient.sameTrustCluster("api.asmr-200.com", "kikoeru.example.com"))
+        assertFalse(AsmrOneClient.sameTrustCluster("a.kikoeru.example", "b.kikoeru.example"))
+
+        val root200 = AsmrOneClient.normalizeRootUrl("https://api.asmr-200.com")
+        val oldOfficialStream =
+            okhttp3.HttpUrl.Companion.run {
+                "https://api.asmr.one/api/media/stream/1/0".toHttpUrl()
+            }
+        val externalCdnStream =
+            okhttp3.HttpUrl.Companion.run { "https://media.example/audio.mp3".toHttpUrl() }
+
+        assertEquals(
+            "https://api.asmr-200.com/api/media/stream/1/0",
+            AsmrOneClient.rewriteOfficialMirror(oldOfficialStream, root200).toString(),
+        )
+        assertEquals(
+            "https://media.example/audio.mp3",
+            AsmrOneClient.rewriteOfficialMirror(externalCdnStream, root200).toString(),
+        )
+    }
 }
