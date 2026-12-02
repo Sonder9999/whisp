@@ -652,21 +652,27 @@ class LibraryStore(
         val normalized = url.toString()
         val isDefault = normalized == AsmrOneClient.API_ROOT && token.isBlank()
         val id = if (isDefault) stableId("asmr.one") else stableId("asmr.one|$normalized")
-        val encrypted = if (token.isNotBlank()) sources.secrets.encrypt(token.trim()) else ""
         val existing = dao.source(id)
-        if (existing == null || existing.root != normalized || existing.secret != encrypted) {
-            dao.putSource(
-                SourceEntity(
-                    id = id,
-                    name = name.trim().ifBlank { url.host },
-                    kind = SourceKind.ASMRONE.raw,
-                    root = normalized,
-                    username = existing?.username.orEmpty().takeIf { token.isBlank() }.orEmpty(),
-                    secret = encrypted.ifEmpty { existing?.secret.orEmpty() },
-                ),
+        if (existing != null) {
+            updateAsmrOneConfig(
+                sourceId = id,
+                name = name,
+                root = normalized,
+                token = token.takeIf { it.isNotBlank() },
             )
-            sources.secrets.evict(id)
+            return id
         }
+        val encrypted = if (token.isNotBlank()) sources.secrets.encrypt(token.trim()) else ""
+        dao.putSource(
+            SourceEntity(
+                id = id,
+                name = name.trim().ifBlank { url.host },
+                kind = SourceKind.ASMRONE.raw,
+                root = normalized,
+                secret = encrypted,
+            ),
+        )
+        sources.secrets.evict(id)
         return id
     }
 

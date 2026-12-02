@@ -11,6 +11,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -104,6 +106,14 @@ private data class AsmrPlaylistDto(
 @Serializable
 private data class AsmrPlaylistPageDto(
     val playlists: List<AsmrPlaylistDto>? = null,
+    val pagination: AsmrPaginationDto? = null,
+)
+
+private data class PlaylistPageResult(
+    val items: List<AsmrPlaylist>,
+    val rawCount: Int,
+    val totalCount: Long?,
+    val isLegacyRest: Boolean,
 )
 
 private class AsmrApiHttpException(
@@ -409,6 +419,7 @@ class AsmrOneClient(
         rating: Int?,
         reviewText: String?,
         previousRating: Int? = null,
+        previousReviewText: String? = null,
         userName: String = "",
     ) {
         if (bearerToken.isBlank()) throw AsmrAuthRequiredException("请先登录 ASMR.ONE 账号")
@@ -417,8 +428,13 @@ class AsmrOneClient(
         require(cleanProgress == null || cleanProgress in AsmrReviewProgress.VALID) { "无效的标记状态" }
         require(rating == null || rating in 1..5) { "评分须在 1 到 5 星之间" }
         val cleanText = reviewText?.trim().orEmpty()
+        val hadReviewText = !previousReviewText.isNullOrBlank()
         if (
-            rating == null && cleanText.isEmpty() && previousRating == null && cleanProgress != null
+            rating == null &&
+                cleanText.isEmpty() &&
+                previousRating == null &&
+                !hadReviewText &&
+                cleanProgress != null
         ) {
             updateReviewProgress(workId, cleanProgress, userName)
             return
@@ -436,7 +452,7 @@ class AsmrOneClient(
                 put("rating", JsonNull)
             }
             executeMutation(clearStarUrl, "PUT", clearPayload)
-            if (cleanProgress == null && cleanText.isEmpty()) return
+            if (cleanProgress == null && cleanText.isEmpty() && !hadReviewText) return
         }
         val url =
             root
@@ -471,7 +487,42 @@ class AsmrOneClient(
         page: Int = 1,
         pageSize: Int = 50,
         filterBy: String = "all",
+    ): List<AsmrPlaylist> = fetchPlaylistPage(page, pageSize, filterBy).items
+
+    suspend fun allPlaylists(
+        pageSize: Int = 50,
+        filterBy: String = "all",
+        maxPages: Int = 20,
     ): List<AsmrPlaylist> {
+        if (bearerToken.isBlank()) throw AsmrAuthRequiredException("请先登录 ASMR.ONE 账号")
+        require(pageSize in 1..100 && maxPages > 0)
+        val merged = LinkedHashMap<String, AsmrPlaylist>()
+        for (page in 1..maxPages) {
+            currentCoroutineContext().ensureActive()
+            val result = fetchPlaylistPage(page, pageSize, filterBy)
+            var newlyAdded = 0
+            for (item in result.items) {
+                if (!merged.containsKey(item.id)) {
+                    merged[item.id] = item
+                    newlyAdded++
+                }
+            }
+            if (result.isLegacyRest || result.rawCount == 0 || newlyAdded == 0) break
+            val total = result.totalCount
+            if (total != null) {
+                if (page.toLong() * pageSize >= total) break
+            } else if (result.rawCount < pageSize) {
+                break
+            }
+        }
+        return merged.values.toList()
+    }
+
+    private suspend fun fetchPlaylistPage(
+        page: Int,
+        pageSize: Int,
+        filterBy: String,
+    ): PlaylistPageResult {
         if (bearerToken.isBlank()) throw AsmrAuthRequiredException("请先登录 ASMR.ONE 账号")
         require(page > 0 && pageSize in 1..100)
         val rpcUrl =
@@ -482,47 +533,64 @@ class AsmrOneClient(
                 .addQueryParameter("pageSize", pageSize.toString())
                 .addQueryParameter("filterBy", filterBy)
                 .build()
+        var isLegacyRest = false
         val dto =
             try {
                 decode<AsmrPlaylistPageDto>(rpcUrl)
             } catch (e: IOException) {
                 if ((e.cause as? OnlineHttpException)?.code != 404) throw e
+                isLegacyRest = true
+                if (page > 1) {
+                    return PlaylistPageResult(
+                        items = emptyList(),
+                        rawCount = 0,
+                        totalCount = 0L,
+                        isLegacyRest = true,
+                    )
+                }
                 val restUrl = root.newBuilder().addPathSegments("api/playlists").build()
                 decode<AsmrPlaylistPageDto>(restUrl)
             }
-        return dto.playlists
-            .orEmpty()
-            .filter { it.id.isNotBlank() }
-            .map { item ->
-                val rawCover =
-                    item.mainCoverUrl.ifBlank {
-                        item.latestWorkId
-                            ?.takeIf { it > 0 }
-                            ?.let { wid ->
-                                root
-                                    .newBuilder()
-                                    .addPathSegments("api/cover")
-                                    .addPathSegment("$wid.jpg")
-                                    .build()
-                                    .toString()
-                            }
-                            .orEmpty()
-                    }
-                val validCover =
-                    rawCover
-                        .takeIf { it.isNotBlank() && !it.contains("no-image") }
-                        ?.let { runCatching { resourceUrl(it).toString() }.getOrNull() }
-                AsmrPlaylist(
-                    id = item.id,
-                    rawName = item.name,
-                    description = item.description.trim(),
-                    privacy = item.privacy,
-                    userName = item.userName,
-                    worksCount = (item.worksCount ?: 0).coerceAtLeast(0),
-                    coverUrl = validCover,
-                    updatedAt = item.updatedAt.take(19),
-                )
-            }
+        val rawPlaylists = dto.playlists.orEmpty()
+        val items =
+            rawPlaylists
+                .filter { it.id.isNotBlank() }
+                .map { item ->
+                    val rawCover =
+                        item.mainCoverUrl.ifBlank {
+                            item.latestWorkId
+                                ?.takeIf { it > 0 }
+                                ?.let { wid ->
+                                    root
+                                        .newBuilder()
+                                        .addPathSegments("api/cover")
+                                        .addPathSegment("$wid.jpg")
+                                        .build()
+                                        .toString()
+                                }
+                                .orEmpty()
+                        }
+                    val validCover =
+                        rawCover
+                            .takeIf { it.isNotBlank() && !it.contains("no-image") }
+                            ?.let { runCatching { resourceUrl(it).toString() }.getOrNull() }
+                    AsmrPlaylist(
+                        id = item.id,
+                        rawName = item.name,
+                        description = item.description.trim(),
+                        privacy = item.privacy,
+                        userName = item.userName,
+                        worksCount = (item.worksCount ?: 0).coerceAtLeast(0),
+                        coverUrl = validCover,
+                        updatedAt = item.updatedAt.take(19),
+                    )
+                }
+        return PlaylistPageResult(
+            items = items,
+            rawCount = rawPlaylists.size,
+            totalCount = dto.pagination?.totalCount,
+            isLegacyRest = isLegacyRest,
+        )
     }
 
     suspend fun playlistWorks(

@@ -603,6 +603,7 @@ class LibrarySync(
         rating: Int?,
         reviewText: String?,
         previousRating: Int? = null,
+        previousReviewText: String? = null,
     ): AsmrReviewState =
         withContext(Dispatchers.IO) {
             withAsmrMirrorFallback(sourceId) { src, client ->
@@ -612,6 +613,7 @@ class LibrarySync(
                     rating = rating,
                     reviewText = reviewText,
                     previousRating = previousRating,
+                    previousReviewText = previousReviewText,
                     userName = src.username,
                 )
             }
@@ -628,7 +630,7 @@ class LibrarySync(
 
     suspend fun asmrPlaylists(sourceId: String): List<AsmrPlaylist> =
         withContext(Dispatchers.IO) {
-            withAsmrMirrorFallback(sourceId) { _, client -> client.playlists() }
+            withAsmrMirrorFallback(sourceId) { _, client -> client.allPlaylists() }
         }
 
     suspend fun addWorkToAsmrPlaylist(sourceId: String, playlistId: String, rjCode: String) =
@@ -651,22 +653,24 @@ class LibrarySync(
         metadataClient: DlsiteClient = sources.dlsite,
     ): AsmrPreview =
         withContext(Dispatchers.IO) {
-            withAsmrMirrorFallback(sourceId) { _, client ->
-                val catalog = client.work(id)
-                require(catalog.id == id) { "作品编号不匹配" }
-                val official =
-                    metadataClient
-                        .work(catalog.rj)
-                        .withPrevious(library.readDlsiteDetails(catalog.workId))
-                val work = official.applyTo(catalog)
-                AsmrPreview(
-                    sourceId,
-                    catalog.artist,
-                    work,
-                    client.index(work, sourceId),
-                    official.details,
-                )
-            }
+            val catalog =
+                withAsmrMirrorFallback(sourceId) { _, client ->
+                    client.work(id).also { require(it.id == id) { "作品编号不匹配" } }
+                }
+            val official =
+                metadataClient
+                    .work(catalog.rj)
+                    .withPrevious(library.readDlsiteDetails(catalog.workId))
+            val work = official.applyTo(catalog)
+            val indexed =
+                withAsmrMirrorFallback(sourceId) { _, client -> client.index(work, sourceId) }
+            AsmrPreview(
+                sourceId = sourceId,
+                catalogArtist = catalog.artist,
+                work = work,
+                indexed = indexed,
+                metadata = official.details,
+            )
         }
 
     suspend fun addAsmrPreview(preview: AsmrPreview): String =

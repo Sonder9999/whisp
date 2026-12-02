@@ -445,4 +445,125 @@ class AsmrOneClientTest {
             AsmrOneClient.rewriteOfficialMirror(externalCdnStream, root200).toString(),
         )
     }
+
+    @Test
+    fun clearingExistingReviewTextUsesFullPutInsteadOfProgressOnlyOrClearStarShortcut() =
+        runBlocking {
+            withMockServer { server ->
+                repeat(4) { server.enqueue(response("""{"message":"ok"}""")) }
+                val client = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), "jwt-demo")
+
+                // 1. Existing note + progress without rating: clearing note sends full PUT with
+                // empty review_text.
+                client.submitReview(
+                    workId = 10L,
+                    progress = AsmrReviewProgress.MARKED,
+                    rating = null,
+                    reviewText = "   ",
+                    previousRating = null,
+                    previousReviewText = "睡前常听",
+                    userName = "listener@example.com",
+                )
+                val clearNoteReq = server.takeRequest()
+                assertEquals("PUT", clearNoteReq.method)
+                assertEquals("false", clearNoteReq.url.queryParameter("starOnly"))
+                assertEquals("false", clearNoteReq.url.queryParameter("progressOnly"))
+                val clearNoteBody = clearNoteReq.body?.utf8().orEmpty()
+                assertTrue(clearNoteBody.contains("\"progress\":\"marked\""))
+                assertTrue(clearNoteBody.contains("\"review_text\":\"\""))
+
+                // 2. No previous note: updating progress alone still uses lightweight progressOnly.
+                client.submitReview(
+                    workId = 10L,
+                    progress = AsmrReviewProgress.LISTENED,
+                    rating = null,
+                    reviewText = "",
+                    previousRating = null,
+                    previousReviewText = "",
+                    userName = "listener@example.com",
+                )
+                val progressOnlyReq = server.takeRequest()
+                assertEquals("true", progressOnlyReq.url.queryParameter("progressOnly"))
+                assertEquals("false", progressOnlyReq.url.queryParameter("starOnly"))
+
+                // 3. Clearing both rating and review_text without progress still sends second PUT
+                // to clear review_text.
+                client.submitReview(
+                    workId = 10L,
+                    progress = null,
+                    rating = null,
+                    reviewText = "",
+                    previousRating = 5,
+                    previousReviewText = "旧备注",
+                )
+                val unstarReq = server.takeRequest()
+                assertEquals("true", unstarReq.url.queryParameter("starOnly"))
+                assertTrue(unstarReq.body?.utf8().orEmpty().contains("\"rating\":null"))
+
+                val finalClearReq = server.takeRequest()
+                assertEquals("false", finalClearReq.url.queryParameter("starOnly"))
+                assertEquals("false", finalClearReq.url.queryParameter("progressOnly"))
+                assertTrue(finalClearReq.body?.utf8().orEmpty().contains("\"review_text\":\"\""))
+            }
+        }
+
+    @Test
+    fun allPlaylistsPaginatesDeduplicatesAndStopsOnLegacyOrStagnantPages() = runBlocking {
+        fun playlistJson(range: IntRange, totalCount: Int? = null): String {
+            val items =
+                range.joinToString(",") { idx ->
+                    """{"id":"pl-$idx","name":"歌单 $idx","works_count":$idx}"""
+                }
+            val pagination = totalCount?.let { ""","pagination":{"totalCount":$it}""" }.orEmpty()
+            return """{"playlists":[$items]$pagination}"""
+        }
+
+        // 1. Multi-page with pagination.totalCount = 65 (50 + 15)
+        withMockServer { server ->
+            server.enqueue(response(playlistJson(1..50, totalCount = 65)))
+            server.enqueue(response(playlistJson(51..65, totalCount = 65)))
+            val client = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), "jwt-demo")
+            val all = client.allPlaylists()
+            assertEquals(65, all.size)
+            assertEquals("pl-1", all.first().id)
+            assertEquals("pl-65", all.last().id)
+            assertEquals(2, server.requestCount)
+            val req1 = server.takeRequest()
+            val req2 = server.takeRequest()
+            assertEquals("1", req1.url.queryParameter("page"))
+            assertEquals("2", req2.url.queryParameter("page"))
+        }
+
+        // 2. Legacy 404 fallback to /api/playlists stops after one fetch even with 50 items
+        withMockServer { server ->
+            server.enqueue(MockResponse.Builder().code(404).body("Not Found").build())
+            server.enqueue(response(playlistJson(1..50)))
+            val client = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), "jwt-demo")
+            val all = client.allPlaylists()
+            assertEquals(50, all.size)
+            assertEquals(2, server.requestCount)
+            assertEquals("/api/playlist/get-playlists", server.takeRequest().url.encodedPath)
+            assertEquals("/api/playlists", server.takeRequest().url.encodedPath)
+        }
+
+        // 3. Server ignoring page parameter and repeating page 1 IDs terminates without looping
+        withMockServer { server ->
+            server.enqueue(response(playlistJson(1..50, totalCount = 120)))
+            server.enqueue(response(playlistJson(1..50, totalCount = 120)))
+            val client = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), "jwt-demo")
+            val all = client.allPlaylists()
+            assertEquals(50, all.size)
+            assertEquals(2, server.requestCount)
+        }
+
+        // 4. Missing pagination object stops when short page (< pageSize) is returned
+        withMockServer { server ->
+            server.enqueue(response(playlistJson(1..50, totalCount = null)))
+            server.enqueue(response(playlistJson(51..62, totalCount = null)))
+            val client = AsmrOneClient(okhttp3.OkHttpClient(), server.url("/"), "jwt-demo")
+            val all = client.allPlaylists()
+            assertEquals(62, all.size)
+            assertEquals(2, server.requestCount)
+        }
+    }
 }

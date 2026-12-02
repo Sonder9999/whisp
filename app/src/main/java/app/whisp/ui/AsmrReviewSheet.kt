@@ -363,6 +363,7 @@ internal fun AsmrReviewSheet(
                                         rating = rating,
                                         reviewText = reviewText,
                                         previousRating = serverBaseline?.rating,
+                                        previousReviewText = serverBaseline?.reviewText,
                                     )
                                 onUpdated(updated.takeIf { it.hasAny })
                                 val label = updated.progressLabel
