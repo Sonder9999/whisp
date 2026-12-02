@@ -299,4 +299,166 @@ class PreReleaseRegressionTest {
             scope.cancel()
         }
     }
+
+    @Test
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun asmrOneStoreLoginCrossClusterClearAndAutomaticFallbackWork() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val db = Room.inMemoryDatabaseBuilder(context, LibraryDatabase::class.java).build()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val fakeSecrets =
+            object : SecretStore() {
+                override fun encrypt(value: String): String =
+                    if (value.isEmpty()) "" else "enc:$value"
+
+                override fun decrypt(value: String): String = value.removePrefix("enc:")
+            }
+        val http = OkHttpClient()
+        val messages = kotlinx.coroutines.flow.MutableSharedFlow<String>(extraBufferCapacity = 8)
+        val sources =
+            SourceRegistry(
+                context = context,
+                scope = scope,
+                dao = db.library(),
+                secrets = fakeSecrets,
+                httpProvider = { http },
+                onlineHttpProvider = { http },
+                dlsiteDiagnosticsProvider = { DlsiteDiagnostics(context) },
+            )
+        val tempDir = java.io.File(context.cacheDir, "asmr-test")
+        val media =
+            MediaSourceRouting(
+                context = context,
+                scope = scope,
+                sources = sources,
+                headersFor = { emptyMap() },
+                storageChanged = {},
+                streamingCacheMiBUpdates = kotlinx.coroutines.flow.flowOf(64),
+                wifiOnlyDownloadsUpdates = kotlinx.coroutines.flow.flowOf(false),
+                messages = messages,
+            )
+        val library =
+            LibraryStore(
+                context = context,
+                scope = scope,
+                database = db,
+                sources = sources,
+                media = media,
+                offlineDir = java.io.File(tempDir, "offline"),
+                customArtworkDir = java.io.File(tempDir, "artwork"),
+                storageChanged = {},
+            )
+        val images =
+            WhispImages(
+                context = context,
+                scope = scope,
+                dao = db.library(),
+                sources = sources,
+                offlineDir = java.io.File(tempDir, "offline"),
+                customArtworkDir = java.io.File(tempDir, "artwork"),
+                readAsset = { _, _ -> ByteArray(0) },
+                streamAsset = { _, _, _ -> 0L },
+                streamingCacheBytes = { 0L },
+                downloadCacheBytes = { 0L },
+                storageChanged = {},
+            )
+        val offline = OfflineStore(context, library, media, images) {}
+        val sync =
+            LibrarySync(
+                context = context,
+                library = library,
+                sources = sources,
+                media = media,
+                offline = offline,
+                images = images,
+                messages = messages,
+                detachTracks = {},
+            )
+        MockWebServer().use { primary ->
+            MockWebServer().use { backup ->
+                primary.start()
+                backup.start()
+                try {
+                    // 1. Official mirror cluster switch keeps encrypted JWT & username;
+                    //    switching to third-party custom server clears both.
+                    val srcId = library.addAsmrOne("ASMR.ONE", "https://api.asmr.one/")
+                    db.library()
+                        .putSource(
+                            db.library()
+                                .source(srcId)!!
+                                .copy(
+                                    username = "listener@example.com",
+                                    secret = fakeSecrets.encrypt("official-jwt"),
+                                ),
+                        )
+                    val clearedOfficial =
+                        library.switchAsmrMirror(srcId, "https://api.asmr-200.com/")
+                    assertFalse(clearedOfficial)
+                    val afterOfficial = db.library().source(srcId)!!
+                    assertEquals("https://api.asmr-200.com/", afterOfficial.root)
+                    assertEquals("listener@example.com", afterOfficial.username)
+                    assertEquals("enc:official-jwt", afterOfficial.secret)
+
+                    val clearedCustom =
+                        library.switchAsmrMirror(srcId, "https://custom.kikoeru.example/")
+                    assertTrue(clearedCustom)
+                    val afterCustom = db.library().source(srcId)!!
+                    assertEquals("", afterCustom.username)
+                    assertEquals("", afterCustom.secret)
+
+                    // 2. Login against MockWebServer encrypts token without storing password.
+                    primary.enqueue(
+                        MockResponse.Builder()
+                            .code(200)
+                            .body(
+                                """{"token":"server-jwt-1","user":{"loggedIn":true,"name":"listener@example.com","group":"user"}}""",
+                            )
+                            .build(),
+                    )
+                    val logged =
+                        library.loginAsmrOne(
+                            sourceId = srcId,
+                            username = "listener@example.com",
+                            password = "do-not-persist-password",
+                            rootOverride = primary.url("/").toString(),
+                        )
+                    assertEquals("listener@example.com", logged.username)
+                    val stored = db.library().source(srcId)!!
+                    assertEquals("enc:server-jwt-1", stored.secret)
+                    assertFalse(stored.secret.contains("do-not-persist-password"))
+
+                    // 3. Automatic mirror fallback on 503 switches root to healthy backup mirror.
+                    val primaryRoot =
+                        AsmrOneClient.normalizeRootUrl(primary.url("/").toString()).toString()
+                    val backupRoot =
+                        AsmrOneClient.normalizeRootUrl(backup.url("/").toString()).toString()
+                    sync.officialMirrorCandidates = listOf(primaryRoot, backupRoot)
+
+                    primary.enqueue(MockResponse.Builder().code(503).body("Down").build())
+                    backup.enqueue(MockResponse.Builder().code(200).body("OK").build())
+                    backup.enqueue(
+                        MockResponse.Builder()
+                            .code(200)
+                            .body(
+                                """{"works":[{"id":1,"source_id":"RJ00000001","title":"示例作品"}],"pagination":{"totalCount":1}}""",
+                            )
+                            .build(),
+                    )
+
+                    val page = sync.asmrPage(AsmrQuery(srcId), 1)
+                    assertEquals(1, page.works.size)
+                    assertEquals(backupRoot, db.library().source(srcId)!!.root)
+
+                    // 4. Logout wipes secret & username cleanly.
+                    library.logoutAsmrOne(srcId)
+                    val loggedOut = db.library().source(srcId)!!
+                    assertEquals("", loggedOut.secret)
+                    assertEquals("", loggedOut.username)
+                } finally {
+                    scope.cancel()
+                    db.close()
+                }
+            }
+        }
+    }
 }
